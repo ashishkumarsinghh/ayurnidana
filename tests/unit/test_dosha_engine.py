@@ -67,7 +67,7 @@ class TestDoshaEngine:
             "heaviness_body_limbs", "excess_mucus_congestion"
         ]
         scores, vikriti = DoshaEngine.calculate_vikriti(symptoms)
-        assert "Sannipataja" in vikriti or "Dvandvaja" in vikriti
+        assert "Sannipataja" in vikriti
 
     def test_ama_assessment_sama_state(self):
         symptoms = [

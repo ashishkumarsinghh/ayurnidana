@@ -3,6 +3,8 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # Copy requirements and install
+COPY pyproject.toml README.md ./
+COPY ayurnidana ./ayurnidana
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

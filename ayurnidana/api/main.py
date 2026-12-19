@@ -1,144 +1,169 @@
-from fastapi import FastAPI, HTTPException
+"""HTTP boundary: validation, session authorization, and application services."""
+from functools import lru_cache
+import os
+from typing import Annotated, Literal
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Dict, List, Optional, Any
-import json
-
-from ayurnidana.core.models import (
-    Gender, AmaStatus, AgniType, KoshthaType,
-    PatientDemographics, AshtaSthanaPariksha, DashavidhaPariksha, ClinicalCase
-)
-from ayurnidana.core.dosha_engine import DoshaEngine
-from ayurnidana.core.nidana_engine import NidanaEngine
-from ayurnidana.core.chikitsa_engine import ChikitsaEngine
-from ayurnidana.core.layman_mapper import (
-    get_symptom_label,
-    get_symptoms_by_category,
-    SYMPTOM_DEFINITIONS,
-    extract_symptoms_with_ai,
-)
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from ayurnidana.core.models import Gender
+from ayurnidana.core.consultation import evaluate_consultation
+from ayurnidana.core.layman_mapper import SYMPTOM_DEFINITIONS, extract_symptoms_with_ai
 from ayurnidana.knowledge.ai_consultant import AIConsultant
-from ayurnidana.ui.components.case_sheet import generate_markdown_case_sheet
-from ayurnidana.api.database import (
-    authenticate_user, register_user, save_consultation, get_user_consultations
-)
+from ayurnidana.api import database as db
 
 app = FastAPI(title="AyurNidana API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware,
+    allow_origins=[o.strip() for o in os.getenv("ALLOWED_ORIGINS", "http://localhost:3000").split(",") if o.strip() and o.strip() != "*"],
+    allow_credentials=True, allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Requested-With"])
 
-ai = AIConsultant()
+@app.middleware("http")
+async def protect_requests(request: Request, call_next):
+    # Custom headers cannot be submitted by cross-site HTML forms.
+    if request.method == "POST" and request.headers.get("x-requested-with") != "AyurNidana":
+        return JSONResponse(status_code=403, content={"detail": "Missing request protection header."})
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
 
-class AuthRequest(BaseModel):
-    identity: str
-    password: str
+@lru_cache
+def get_ai():
+    return AIConsultant()
 
-class RegisterRequest(BaseModel):
-    username: str
-    email: str
-    password: str
-    full_name: str
-    age: int
-    gender: str
+def current_user(ayurnidana_session: Annotated[str | None, Cookie()] = None):
+    user = db.get_session_user(ayurnidana_session)
+    if not user:
+        raise HTTPException(401, "Please sign in to access your history.")
+    return user
 
-class ExtractRequest(BaseModel):
-    story: str
+class RequestModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
-class ConsultRequest(BaseModel):
-    patient_name: str
-    age: int
-    gender: str
-    symptoms: Dict[str, str]
-    tongue: str
-    stool: str
-    hunger: str
-    comorbidities: str = ""
+class AuthRequest(RequestModel):
+    identity: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=256)
 
-class ChatRequest(BaseModel):
-    patient_summary: str
-    diagnosis_summary: str
-    treatment_summary: str
-    user_question: str
+class RegisterRequest(RequestModel):
+    username: str = Field(min_length=3, max_length=100)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=256)
+    full_name: str = Field(max_length=200)
+    age: int = Field(ge=1, le=120)
+    gender: Gender
+
+class ExtractRequest(RequestModel):
+    story: str = Field(min_length=1, max_length=10000)
+
+class ConsultRequest(RequestModel):
+    patient_name: str = Field(min_length=1, max_length=200)
+    age: int = Field(ge=1, le=120)
+    gender: Gender
+    symptoms: dict[str, Literal["sometimes", "constant"]] = Field(max_length=150)
+    tongue: Literal["clean", "white", "red", "dry"]
+    stool: Literal["normal", "hard", "loose", "sticky"]
+    hunger: Literal["normal", "intense", "irregular", "weak"]
+    comorbidities: str = Field(default="", max_length=5000)
+
+    @field_validator("symptoms")
+    @classmethod
+    def known_symptoms(cls, value):
+        if set(value) - SYMPTOM_DEFINITIONS.keys():
+            raise ValueError("Unrecognized symptom identifiers")
+        return value
+
+class ChatRequest(RequestModel):
+    patient_summary: str = Field(max_length=10000)
+    diagnosis_summary: str = Field(max_length=15000)
+    treatment_summary: str = Field(max_length=30000)
+    user_question: str = Field(min_length=1, max_length=5000)
+
+class SaveHistoryRequest(RequestModel):
+    user_id: int | None = None  # Older clients: checked, never trusted as authority.
+    story: str = Field(max_length=10000)
+    symptoms: dict = Field(max_length=150)
+    primary_condition: str = Field(max_length=500)
+    sanskrit_name: str = Field(max_length=500)
+    dosha_scores: dict[str, float]
+    treatment_summary: str = Field(max_length=30000)
+    case_sheet_md: str = Field(default="", max_length=100000)
+
+def set_session(response, user, request):
+    old = request.cookies.get("ayurnidana_session")
+    if old:
+        db.delete_session(old)
+    response.set_cookie("ayurnidana_session", db.create_session(user["id"]),
+        httponly=True, secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+        samesite="lax", max_age=db.SESSION_SECONDS, path="/")
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
 
 @app.post("/api/auth/login")
-def login(req: AuthRequest):
-    ok, msg, user = authenticate_user(req.identity, req.password)
-    if not ok: raise HTTPException(status_code=401, detail=msg)
+def login(req: AuthRequest, response: Response, request: Request):
+    ok, msg, user = db.authenticate_user(req.identity, req.password)
+    if not ok:
+        raise HTTPException(401, msg)
+    set_session(response, user, request)
     return {"user": user, "message": msg}
 
-@app.post("/api/auth/register")
-def register(req: RegisterRequest):
-    ok, msg, user = register_user(req.username, req.email, req.password, req.full_name, req.age, req.gender)
-    if not ok: raise HTTPException(status_code=400, detail=msg)
+@app.post("/api/auth/register", status_code=201)
+def register(req: RegisterRequest, response: Response, request: Request):
+    ok, msg, user = db.register_user(**req.model_dump())
+    if not ok:
+        raise HTTPException(400, msg)
+    set_session(response, user, request)
     return {"user": user, "message": msg}
+
+@app.get("/api/auth/me")
+def me(user=Depends(current_user)):
+    return {"user": user}
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    token = request.cookies.get("ayurnidana_session")
+    if token:
+        db.delete_session(token)
+    response.delete_cookie("ayurnidana_session", path="/")
+    return {"message": "Signed out."}
 
 @app.get("/api/symptoms")
 def get_symptoms():
     return SYMPTOM_DEFINITIONS
 
 @app.post("/api/symptoms/extract")
-def extract_symptoms(req: ExtractRequest):
-    found = extract_symptoms_with_ai(req.story, ai)
-    return {"extracted": found}
+def extract_symptoms(req: ExtractRequest, ai=Depends(get_ai)):
+    return {"extracted": extract_symptoms_with_ai(req.story, ai)}
 
 @app.post("/api/consult")
 def run_consultation(req: ConsultRequest):
-    tongue_str = {"clean": "Clean — healthy pink, no coating", "white": "Thick white coating (Ama / Kapha)", "red": "Red, yellow, or inflamed (Pitta)", "dry": "Dry, rough, or cracked (Vata)"}.get(req.tongue, "Clean")
-    stool_str = {"normal": "Normal, regular, easy to pass", "hard": "Hard, dry, pebble-like", "loose": "Loose, watery, urgent", "sticky": "Sticky, heavy, foul-smelling"}.get(req.stool, "Normal")
-    hunger_str = {"normal": "Normal and steady", "intense": "Intense & sharp", "irregular": "Irregular", "weak": "Weak / sluggish"}.get(req.hunger, "Normal")
-
-    dosha_pct, vikriti = DoshaEngine.calculate_vikriti(req.symptoms)
-    ama_status, ama_reasons = DoshaEngine.assess_ama(req.symptoms, tongue_str)
-    dhatus, srotas = DoshaEngine.determine_dhatu_and_srotas(req.symptoms)
-
-    if "sharp" in hunger_str.lower() or "intense" in hunger_str.lower(): agni = AgniType.TIKSHNAGNI
-    elif "weak" in hunger_str.lower() or ama_status == AmaStatus.SAMA: agni = AgniType.MANDAGNI
-    elif "irregular" in hunger_str.lower(): agni = AgniType.VISHAMAGNI
-    else: agni = AgniType.SAMAGNI
-
-    if "hard" in stool_str.lower(): koshtha = KoshthaType.KRURA
-    elif "loose" in stool_str.lower(): koshtha = KoshthaType.MRIDU
-    else: koshtha = KoshthaType.MADHYAMA
-
-    dx = NidanaEngine.diagnose(req.symptoms, vikriti, ama_status, agni, koshtha, dhatus, srotas, req.age, req.comorbidities)
-    dasha = DashavidhaPariksha(prakriti=vikriti.split("(")[0].strip(), vikriti=vikriti, sara_tissue_excellence="Madhyama", samhanana_compactness="Madhyama", sattva_mental_strength="Madhyama", ahara_shakti_digestive_power=hunger_str, vyayama_shakti_physical_stamina="Madhyama", vaya_age_stage="Madhyamavastha" if req.age < 60 else "Vriddhavastha")
-    
-    tx = ChikitsaEngine.generate_plan(dx, dasha, req.age, req.comorbidities, "Current Season")
-
-    return {
-        "diagnosis": dx.dict() if hasattr(dx, 'dict') else dx.__dict__,
-        "treatment": tx.dict() if hasattr(tx, 'dict') else tx.__dict__,
-        "dosha_pct": dosha_pct,
-        "ama_status": ama_status.value if hasattr(ama_status, 'value') else str(ama_status),
-        "agni": agni.value if hasattr(agni, 'value') else str(agni),
-        "koshtha": koshtha.value if hasattr(koshtha, 'value') else str(koshtha)
-    }
+    try:
+        return evaluate_consultation(req)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 @app.post("/api/chat")
-def ask_vaidya(req: ChatRequest):
-    resp = ai.synthesize_consultation(req.patient_summary, req.diagnosis_summary, req.treatment_summary, req.user_question, "layman")
-    return {"reply": resp}
+def ask_vaidya(req: ChatRequest, ai=Depends(get_ai)):
+    if not ai.is_configured():
+        raise HTTPException(503, "The AI assistant is currently unavailable.")
+    return {"reply": ai.synthesize_consultation(**req.model_dump(), mode="layman")}
+
+@app.get("/api/history")
+def history(user=Depends(current_user)):
+    return db.get_user_consultations(user["id"])
 
 @app.get("/api/history/{user_id}")
-def history(user_id: int):
-    return get_user_consultations(user_id)
+def legacy_history(user_id: int, user=Depends(current_user)):
+    if user_id != user["id"]:
+        raise HTTPException(403, "You can only access your own history.")
+    return db.get_user_consultations(user["id"])
 
-class SaveHistoryRequest(BaseModel):
-    user_id: int
-    story: str
-    symptoms: dict
-    primary_condition: str
-    sanskrit_name: str
-    dosha_scores: dict
-    treatment_summary: str
-    case_sheet_md: str = ''
-
-@app.post("/api/history")
-def save_hist(req: SaveHistoryRequest):
-    cid = save_consultation(req.user_id, req.story, req.symptoms, req.primary_condition, req.sanskrit_name, req.dosha_scores, req.treatment_summary, req.case_sheet_md)
+@app.post("/api/history", status_code=201)
+def save_hist(req: SaveHistoryRequest, user=Depends(current_user)):
+    if req.user_id is not None and req.user_id != user["id"]:
+        raise HTTPException(403, "You can only save your own history.")
+    cid = db.save_consultation(user["id"], req.story, req.symptoms, req.primary_condition,
+        req.sanskrit_name, req.dosha_scores, req.treatment_summary, req.case_sheet_md)
     return {"id": cid}

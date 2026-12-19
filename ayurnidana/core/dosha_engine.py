@@ -127,10 +127,10 @@ class DoshaEngine:
 
         if top_pct >= 60.0:
             pattern = f'{top_name} Pradhana (Predominantly {top_name} Vikriti)'
-        elif (top_pct - second_pct) <= 15.0:
-            pattern = f'Dvandvaja ({top_name}-{second_name} Dual Imbalance)'
         elif all(p >= 25.0 for p in percentages.values()):
             pattern = 'Sannipataja (Tridoshic Imbalance)'
+        elif (top_pct - second_pct) <= 15.0:
+            pattern = f'Dvandvaja ({top_name}-{second_name} Dual Imbalance)'
         else:
             pattern = f'{top_name} with secondary {second_name} Vikriti'
 
@@ -190,4 +190,4 @@ class DoshaEngine:
         if any(w in sym_str for w in ['sweat', 'daha', 'burning']):
             srotas.add('Svedavaha Srotas (Sweat Gland Channel)')
 
-        return list(dhatus) or ['Rasa Dhatu (Plasma)'], list(srotas) or ['Annavaha Srotas (Digestive)']
+        return sorted(dhatus) or ['Rasa Dhatu (Plasma)'], sorted(srotas) or ['Annavaha Srotas (Digestive)']

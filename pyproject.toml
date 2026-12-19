@@ -24,5 +24,12 @@ dependencies = [
 [project.scripts]
 ayurnidana = "ayurnidana.ui.app:main"
 
-[tool.setuptools]
-packages = ["ayurnidana"]
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27", "build>=1.2"]
+
+[tool.setuptools.packages.find]
+include = ["ayurnidana*"]
+exclude = ["ayurnidana.tests*"]
+
+[tool.pytest.ini_options]
+markers = ["live: requires external services, credentials, or a local treatise library"]

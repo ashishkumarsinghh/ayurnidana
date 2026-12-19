@@ -7,7 +7,7 @@ import sqlite3
 import hashlib
 import secrets
 import json
-from datetime import datetime
+from contextlib import closing
 from typing import Optional, Dict, Any, List, Tuple
 
 # Default database path in project data folder or user home
@@ -25,7 +25,7 @@ def get_connection() -> sqlite3.Connection:
 
 def init_db():
     """Initializes the database schema if not already present."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -94,7 +94,7 @@ def register_user(
     pwd_hash, salt = _hash_password(password)
 
     try:
-        with get_connection() as conn:
+        with closing(get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -133,7 +133,7 @@ def authenticate_user(username_or_email: str, password: str) -> Tuple[bool, str,
     if not query_str or not password:
         return False, "Please enter your username/email and password.", None
 
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -148,7 +148,7 @@ def authenticate_user(username_or_email: str, password: str) -> Tuple[bool, str,
             return False, "No account found with that username or email.", None
 
         expected_hash, _ = _hash_password(password, row["salt"])
-        if expected_hash != row["password_hash"]:
+        if not secrets.compare_digest(expected_hash, row["password_hash"]):
             return False, "Incorrect password. Please try again.", None
 
         user_data = {
@@ -174,7 +174,7 @@ def save_consultation(
     """Saves a consultation report to the user's permanent medical history."""
     init_db()
     try:
-        with get_connection() as conn:
+        with closing(get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -204,7 +204,7 @@ def get_user_consultations(user_id: int) -> List[Dict[str, Any]]:
     """Retrieves all past consultations for the given user, latest first."""
     init_db()
     try:
-        with get_connection() as conn:
+        with closing(get_connection()) as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
@@ -234,5 +234,4 @@ def get_user_consultations(user_id: int) -> List[Dict[str, Any]]:
     except Exception:
         return []
 
-# Auto-initialize on import
-init_db()
+
